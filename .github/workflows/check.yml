@@ -1,0 +1,54 @@
+name: check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, cc: gcc }
+          - { os: ubuntu-latest, cc: clang }
+          - { os: macos-latest,  cc: clang }
+    runs-on: ${{ matrix.os }}
+    env:
+      CC: ${{ matrix.cc }}
+      CFLAGS: -Werror
+    steps:
+      - uses: actions/checkout@v4
+      - run: make test
+      - run: make fuzz
+
+  sanitize:
+    # ASan and UBSan cannot see inside the allocator's own arenas, but they
+    # do watch the allocator's code: misaligned loads, overflow, bad shifts,
+    # and anything the tests themselves get wrong.
+    runs-on: ubuntu-latest
+    env: { CC: clang }
+    steps:
+      - uses: actions/checkout@v4
+      - run: make sanitize
+
+  mutants:
+    # Build the fuzzer with each injected bug and fail unless every one is caught.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: make mutants
+
+  bench:
+    # Against glibc's allocator. Timings are CPU time, median of seven
+    # interleaved runs; the raw numbers are uploaded as an artefact.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: make bench
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bench
+          path: docs/bench.json
