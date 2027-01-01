@@ -240,7 +240,7 @@ static void realloc_grow(void) {
                 requested_live += len - b[i].n;
                 if (requested_live > requested_peak) requested_peak = requested_live;
                 b[i].p = q; b[i].n = len;
-                ops++;
+                if ((++ops & 255) == 0 && full_touch) sample();
             }
         }
         for (int i = 0; i < LIVE; i++) put(b[i].p, b[i].n);

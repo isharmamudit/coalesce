@@ -60,16 +60,17 @@ def main():
         print(f"  measured {w}", file=sys.stderr)
 
     mib = lambda b: b / (1 << 20)
-    print(f"\n{'workload':<15}{'system':>9}{'coalesce':>10}{'harness':>9}  {'own cost':>9}  {'worst':>6}   {'peak resident, MiB':>26}")
-    print(f"{'':<15}{'ns/op':>9}{'ns/op':>10}{'ns/op':>9}  {'c / s':>9}  {'spread':>6}   {'asked   system  coalesce':>26}")
+    # Own cost is reported in nanoseconds, not as a ratio. Where glibc's own
+    # cost is indistinguishable from the harness, a ratio divides by nearly
+    # zero - the first run reported coalesce as 848 times slower on fifo.
+    print(f"\n{'workload':<15}{'total ns/op':>20}{'harness':>9}{'own cost, ns/op':>20}  {'worst':>6}   {'peak resident, MiB':>26}")
+    print(f"{'':<15}{'system':>10}{'coalesce':>10}{'':>9}{'system':>10}{'coalesce':>10}  {'spread':>6}   {'asked   system  coalesce':>26}")
     for r in results:
-        s_own = r["system"] - r["harness"]
-        c_own = r["coalesce"] - r["harness"]
-        r["own_ratio"] = c_own / s_own if s_own > 0 else None
+        r["system_own"] = max(0.0, r["system"] - r["harness"])
+        r["coalesce_own"] = max(0.0, r["coalesce"] - r["harness"])
         spread = max(r["system_spread"], r["coalesce_spread"], r["harness_spread"])
-        own = f"{r['own_ratio']:.2f}x" if r["own_ratio"] else "n/a"
-        print(f"{r['workload']:<15}{r['system']:>9.1f}{r['coalesce']:>10.1f}{r['harness']:>9.1f}"
-              f"  {own:>9}  {spread:>5.0%}   "
+        print(f"{r['workload']:<15}{r['system']:>10.1f}{r['coalesce']:>10.1f}{r['harness']:>9.1f}"
+              f"{r['system_own']:>10.1f}{r['coalesce_own']:>10.1f}  {spread:>5.0%}   "
               f"{mib(r['requested_peak']):>9.1f}{mib(r['system_rss']):>9.1f}{mib(r['coalesce_rss']):>10.1f}")
 
     os.makedirs(os.path.join(ROOT, "docs"), exist_ok=True)

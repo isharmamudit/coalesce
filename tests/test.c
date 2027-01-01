@@ -281,6 +281,24 @@ TEST(size_classes_are_monotonic) {
     EXPECT(ca_size_class(64) == 1);
 }
 
+/* The class computation was a loop and is now a bit trick. Pin the two as
+ * identical for every block size the allocator can produce, and well past. */
+static int size_class_by_loop(size_t size) {
+    int c = 0;
+    size_t s = CA_MIN_BLOCK;
+    while (c < CA_CLASSES - 1 && (s << 1) <= size) { s <<= 1; c++; }
+    return c;
+}
+
+TEST(size_class_matches_its_definition) {
+    int same = 1;
+    for (size_t s = CA_MIN_BLOCK; s <= (64u << 20); s += (s < 65536 ? 16 : 4096)) {
+        if (ca_size_class(s) != size_class_by_loop(s)) { same = 0; break; }
+    }
+    EXPECT(same);
+    EXPECT(ca_size_class(SIZE_MAX) == CA_CLASSES - 1);
+}
+
 TEST(statistics_balance) {
     void *p[100];
     for (int i = 0; i < 100; i++) p[i] = ca_malloc((size_t)i * 10 + 1);
@@ -378,6 +396,7 @@ int main(void) {
     RUN(realloc_crosses_between_arena_and_large);
     RUN(empty_arenas_go_back_except_the_last);
     RUN(size_classes_are_monotonic);
+    RUN(size_class_matches_its_definition);
     RUN(statistics_balance);
     RUN(checker_catches_an_overflow_into_the_next_header);
     RUN(checker_catches_a_corrupted_free_list);
@@ -389,6 +408,6 @@ int main(void) {
         fprintf(stderr, "%d of %d checks failed\n", failures, checks);
         return 1;
     }
-    printf("21 tests, %d checks, all passed\n", checks);
+    printf("22 tests, %d checks, all passed\n", checks);
     return 0;
 }

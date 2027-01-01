@@ -76,14 +76,13 @@ static size_t block_for(size_t size) {
     return need < CA_MIN_BLOCK ? CA_MIN_BLOCK : need;
 }
 
+/* Class c holds blocks in [32 << c, 64 << c), so the class is the position
+ * of the highest set bit, less five. This runs on every malloc and every
+ * free; it used to be a loop over the classes, and is now one instruction. */
 int ca_size_class(size_t size) {
-    int c = 0;
-    size_t s = CA_MIN_BLOCK;
-    while (c < CA_CLASSES - 1 && (s << 1) <= size) {
-        s <<= 1;
-        c++;
-    }
-    return c;
+    if (size < CA_MIN_BLOCK) return 0;
+    int c = 63 - __builtin_clzll((unsigned long long)size) - 5;
+    return c < CA_CLASSES - 1 ? c : CA_CLASSES - 1;
 }
 
 /* --- statistics ------------------------------------------------------ */
