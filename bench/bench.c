@@ -15,6 +15,16 @@
 #include <sys/resource.h>
 #include <time.h>
 
+#include <fcntl.h>
+#include <unistd.h>
+
+#ifdef __APPLE__
+#include <mach/mach.h>
+#include <malloc/malloc.h>
+#elif defined(__GLIBC__)
+#include <malloc.h>
+#endif
+
 #include "coalesce.h"
 
 typedef struct {
@@ -23,6 +33,9 @@ typedef struct {
     void (*release)(void *);
     void *(*resize)(void *, size_t);
 } allocator;
+
+static const allocator *A;
+static int full_touch;
 
 /*
  * The harness floor. It hands out slots from a small ring that was faulted
@@ -60,8 +73,6 @@ static const allocator SYSTEM   = { "system",   malloc,     free,      realloc }
 static const allocator COALESCE = { "coalesce", ca_malloc,  ca_free,   ca_realloc };
 static const allocator HARNESS  = { "harness",  ring_alloc, ring_free, ring_realloc };
 
-static const allocator *A;
-static int full_touch;
 static uint64_t rng = 0x5eed;
 static size_t requested_live, requested_peak;
 static unsigned long long ops;
@@ -88,16 +99,76 @@ static void touch(void *p, size_t n) {
     else { ((volatile char *)p)[0] = 1; ((volatile char *)p)[n - 1] = 1; }
 }
 
+/* --- footprint ------------------------------------------------------
+ *
+ * Peak RSS from getrusage looked like the obvious measure and was wrong:
+ * it is a high-water mark for the whole process, and when start-up had
+ * already touched more memory than a small workload ever does, the
+ * workload's own peak vanished under it and read as zero. So footprint is
+ * sampled instead, two ways: the resident set as it is right now, and the
+ * bytes each allocator says it is holding from the operating system.
+ */
+static size_t current_rss(void) {
+#ifdef __APPLE__
+    mach_task_basic_info_data_t info;
+    mach_msg_type_number_t n = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&info, &n) != KERN_SUCCESS) return 0;
+    return (size_t)info.resident_size;
+#else
+    static int fd = -1;
+    char buf[128];
+    if (fd < 0) fd = open("/proc/self/statm", O_RDONLY);
+    ssize_t k = fd < 0 ? -1 : pread(fd, buf, sizeof buf - 1, 0);
+    if (k <= 0) return 0;
+    buf[k] = 0;
+    unsigned long total = 0, resident = 0;
+    if (sscanf(buf, "%lu %lu", &total, &resident) != 2) return 0;
+    return (size_t)resident * (size_t)sysconf(_SC_PAGESIZE);
+#endif
+}
+
+static int is_coalesce;
+static int is_system;
+
+static size_t held_from_os(void) {
+    if (is_coalesce) {
+        ca_stats st;
+        ca_get_stats(&st);
+        return st.heap_bytes;
+    }
+    if (is_system) {
+#ifdef __APPLE__
+        malloc_statistics_t ms;
+        malloc_zone_statistics(NULL, &ms);
+        return ms.size_allocated;
+#elif defined(__GLIBC__)
+        struct mallinfo2 mi = mallinfo2();
+        return mi.arena + mi.hblkhd;
+#endif
+    }
+    return 0;
+}
+
+static size_t rss_base, rss_peak, held_base, held_peak;
+
+static void sample(void) {
+    size_t r = current_rss(), h = held_from_os();
+    if (r > rss_peak) rss_peak = r;
+    if (h > held_peak) held_peak = h;
+}
+
 static void *get(size_t n) {
     void *p = A->alloc(n);
     if (!p) { fprintf(stderr, "allocation failed\n"); exit(1); }
     touch(p, n);
     requested_live += n;
     if (requested_live > requested_peak) requested_peak = requested_live;
-    ops++;
+    if (full_touch && (++ops & 255) == 0) sample();
+    else if (!full_touch) ops++;
     return p;
 }
 static void put(void *p, size_t n) {
+    if (full_touch && (ops & 255) == 0) sample();   /* just before the free, at the local peak */
     A->release(p);
     requested_live -= n;
     ops++;
@@ -107,15 +178,25 @@ static void put(void *p, size_t n) {
 
 typedef struct { void *p; size_t n; } obj;
 
+/* The harness's own bookkeeping lives in a mapping of its own, so neither
+ * allocator is charged for it. It used to come from calloc, which put four
+ * megabytes of slot arrays on the system allocator's bill in every run. */
+static obj *scratch(size_t count) {
+    void *m = mmap(NULL, count * sizeof(obj), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (m == MAP_FAILED) { perror("mmap"); exit(1); }
+    return m;
+}
+static void unscratch(obj *o, size_t count) { munmap(o, count * sizeof(obj)); }
+
 static void churn(size_t slots, unsigned long long steps, size_t lo, size_t hi, int logscale) {
-    obj *o = calloc(slots, sizeof *o);
+    obj *o = scratch(slots);
     for (unsigned long long i = 0; i < steps; i++) {
         obj *s = &o[next_random() % slots];
         if (s->p) { put(s->p, s->n); s->p = NULL; }
         else { s->n = logscale ? log_uniform(lo, hi) : between(lo, hi); s->p = get(s->n); }
     }
     for (size_t i = 0; i < slots; i++) if (o[i].p) put(o[i].p, o[i].n);
-    free(o);
+    unscratch(o, slots);
 }
 
 static void small_churn(void) { churn(10000, 3000000, 16, 256, 0); }
@@ -123,17 +204,17 @@ static void mixed_churn(void) { churn(10000, 1000000, 16, 32768, 1); }
 
 static void lifo(void) {
     enum { N = 5000, ROUNDS = 300 };
-    obj *o = calloc(N, sizeof *o);
+    obj *o = scratch(N);
     for (int r = 0; r < ROUNDS; r++) {
         for (int i = 0; i < N; i++) { o[i].n = between(16, 512); o[i].p = get(o[i].n); }
         for (int i = N - 1; i >= 0; i--) put(o[i].p, o[i].n);
     }
-    free(o);
+    unscratch(o, N);
 }
 
 static void fifo(void) {
     enum { N = 5000 };
-    obj *o = calloc(N, sizeof *o);
+    obj *o = scratch(N);
     for (int i = 0; i < N; i++) { o[i].n = between(16, 512); o[i].p = get(o[i].n); }
     for (unsigned long long i = 0; i < 1500000; i++) {
         obj *s = &o[i % N];   /* the oldest */
@@ -142,7 +223,7 @@ static void fifo(void) {
         s->p = get(s->n);
     }
     for (int i = 0; i < N; i++) put(o[i].p, o[i].n);
-    free(o);
+    unscratch(o, N);
 }
 
 /* Many buffers growing a little at a time, interleaved, so in-place growth
@@ -170,13 +251,13 @@ static void realloc_grow(void) {
  * other one, then ask for blocks too large to fit in any of the holes. */
 static void fragmentation(void) {
     enum { SMALL = 200000, LARGE = 60000 };
-    obj *s = calloc(SMALL, sizeof *s), *l = calloc(LARGE, sizeof *l);
+    obj *s = scratch(SMALL), *l = scratch(LARGE);
     for (int i = 0; i < SMALL; i++) { s[i].n = 64; s[i].p = get(64); }
     for (int i = 0; i < SMALL; i += 2) { put(s[i].p, 64); s[i].p = NULL; }
     for (int i = 0; i < LARGE; i++) { l[i].n = 256; l[i].p = get(256); }
     for (int i = 1; i < SMALL; i += 2) put(s[i].p, 64);
     for (int i = 0; i < LARGE; i++) put(l[i].p, 256);
-    free(s); free(l);
+    unscratch(s, SMALL); unscratch(l, LARGE);
 }
 
 static void large(void) { churn(32, 40000, 150000, 1000000, 1); }
@@ -216,14 +297,18 @@ int main(int argc, char **argv) {
         fprintf(stderr, "usage: bench --alloc system|coalesce|harness --workload NAME [--full-touch] | --list\n");
         return 2;
     }
-    if (!strcmp(alloc, "system")) A = &SYSTEM;
-    else if (!strcmp(alloc, "coalesce")) A = &COALESCE;
+    if (!strcmp(alloc, "system")) { A = &SYSTEM; is_system = 1; }
+    else if (!strcmp(alloc, "coalesce")) { A = &COALESCE; is_coalesce = 1; }
     else if (!strcmp(alloc, "harness")) { A = &HARNESS; ring_init(); }
     else { fprintf(stderr, "unknown allocator %s\n", alloc); return 2; }
 
     for (size_t k = 0; k < sizeof WORKLOADS / sizeof WORKLOADS[0]; k++) {
         if (strcmp(WORKLOADS[k].name, workload)) continue;
         size_t baseline = peak_rss();
+        rss_base = current_rss();
+        held_base = held_from_os();
+        rss_peak = rss_base;
+        held_peak = held_base;
         /* CPU time, not wall time: on a busy machine a process spends much
          * of its wall time waiting for a core, and that wait says nothing
          * about the allocator. CPU time counts only work this process did,
@@ -232,13 +317,16 @@ int main(int argc, char **argv) {
         clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t0);
         WORKLOADS[k].run();
         clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t1);
+        if (full_touch) sample();
         double seconds = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) / 1e9;
         ca_stats st;
         ca_get_stats(&st);
         printf("{\"workload\":\"%s\",\"alloc\":\"%s\",\"ops\":%llu,\"seconds\":%.6f,"
-               "\"ns_per_op\":%.2f,\"rss_added\":%zu,\"requested_peak\":%zu,\"heap_peak\":%zu}\n",
+               "\"ns_per_op\":%.2f,\"maxrss_added\":%zu,\"rss_peak\":%zu,\"held_peak\":%zu,"
+               "\"requested_peak\":%zu,\"heap_peak\":%zu}\n",
                workload, A->name, ops, seconds, seconds * 1e9 / (double)ops,
                peak_rss() > baseline ? peak_rss() - baseline : 0,
+               rss_peak - rss_base, held_peak - held_base,
                requested_peak, A == &COALESCE ? st.peak_heap : 0);
         return 0;
     }

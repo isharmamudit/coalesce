@@ -53,16 +53,15 @@ def main():
             row[a + "_spread"] = (max(samples[a]) - min(samples[a])) / row[a]
         for a in ("system", "coalesce"):
             f = run(a, w, full=True)
-            row[f"{a}_rss"] = f["rss_added"]
+            row[f"{a}_rss"] = f["rss_peak"]
+            row[f"{a}_held"] = f["held_peak"]
             row["requested_peak"] = f["requested_peak"]
-            if a == "coalesce":
-                row["coalesce_heap"] = f["heap_peak"]
         results.append(row)
         print(f"  measured {w}", file=sys.stderr)
 
     mib = lambda b: b / (1 << 20)
-    print(f"\n{'workload':<15}{'system':>9}{'coalesce':>10}{'harness':>9}  {'own cost':>9}  {'worst':>6}   {'resident, MiB':>22}")
-    print(f"{'':<15}{'ns/op':>9}{'ns/op':>10}{'ns/op':>9}  {'c / s':>9}  {'spread':>6}   {'system  coalesce  asked':>22}")
+    print(f"\n{'workload':<15}{'system':>9}{'coalesce':>10}{'harness':>9}  {'own cost':>9}  {'worst':>6}   {'peak resident, MiB':>26}")
+    print(f"{'':<15}{'ns/op':>9}{'ns/op':>10}{'ns/op':>9}  {'c / s':>9}  {'spread':>6}   {'asked   system  coalesce':>26}")
     for r in results:
         s_own = r["system"] - r["harness"]
         c_own = r["coalesce"] - r["harness"]
@@ -71,7 +70,7 @@ def main():
         own = f"{r['own_ratio']:.2f}x" if r["own_ratio"] else "n/a"
         print(f"{r['workload']:<15}{r['system']:>9.1f}{r['coalesce']:>10.1f}{r['harness']:>9.1f}"
               f"  {own:>9}  {spread:>5.0%}   "
-              f"{mib(r['system_rss']):>6.1f}{mib(r['coalesce_rss']):>10.1f}{mib(r['requested_peak']):>7.1f}")
+              f"{mib(r['requested_peak']):>9.1f}{mib(r['system_rss']):>9.1f}{mib(r['coalesce_rss']):>10.1f}")
 
     os.makedirs(os.path.join(ROOT, "docs"), exist_ok=True)
     with open(os.path.join(ROOT, "docs", "bench.json"), "w") as f:
